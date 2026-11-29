@@ -28,7 +28,6 @@
  ;; If there is more than one, they won't work right.
  '(create-lockfiles nil)
  '(enable-recursive-minibuffers t)
- '(gc-cons-threshold 16000000)
  '(history-length 1000)
  '(indent-tabs-mode nil)
  '(make-backup-files nil)
@@ -41,8 +40,6 @@
  '(tab-width 4)
  '(tool-bar-mode nil)
  '(treesit-font-lock-level 4)
- '(warning-suppress-log-types '((use-package)))
- '(warning-suppress-types '((use-package)))
  '(whitespace-display-mappings '((space-mark 12288 [9633]) (tab-mark 9 [187 9])))
  '(whitespace-global-modes '(not dired-mode))
  '(whitespace-space-regexp "\\(　+\\)")
@@ -90,9 +87,12 @@
 (defvar local-lisp-load-path "~/.emacs.d/lisp")
 (add-to-list 'load-path local-lisp-load-path)
 
-;; Load version manager diagnostic tools (supports asdf and mise)
-;; Provides M-x check-version-manager-environment, version-manager-quick-fix, etc.
-(require 'check-version-manager)
+;; Version manager diagnostic tools (supports asdf and mise)
+(dolist (cmd '(check-version-manager-environment
+               version-manager-reshim-all
+               version-manager-verify-tool-versions
+               version-manager-quick-fix))
+  (autoload cmd "check-version-manager" nil t))
 
 ;;; Font settings
 ;; Only macOS needs real work here: Menlo has no Japanese glyphs and covers the
@@ -134,13 +134,6 @@
 (straight-use-package '(project :type built-in))
 
 (use-package diminish :commands diminish)
-(use-package auto-package-update
-  :custom
-  (auto-package-update-delete-old-versions t)
-  (auto-package-update-hide-results t)
-  :commands auto-package-update-maybe
-  :config
-  (auto-package-update-maybe))
 (use-package which-key :diminish :hook (after-init . which-key-mode))
 
 ;;; ========================================
@@ -185,6 +178,7 @@
   (add-to-list 'auth-sources 'macos-keychain-internet))
 (use-package auth-source-kwallet
   :straight (:host github :repo "phelrine/auth-source-kwallet" :files ("auth-source-kwallet.el"))
+  :if (eq system-type 'gnu/linux)
   :config
   (if (executable-find auth-source-kwallet-executable)
       (auth-source-kwallet-enable)))
@@ -221,15 +215,6 @@
 
 (use-package volatile-highlights :diminish :hook (after-init . volatile-highlights-mode))
 (use-package beacon :diminish beacon-mode :hook (after-init . beacon-mode) :custom (beacon-color "light green"))
-
-(use-package popwin
-  :commands popwin-mode
-  :config
-  (popwin-mode 1)
-  (nconc popwin:special-display-config
-         '((" *auto-async-byte-compile*" :noselect t)
-           ("*Warnings*" :noselect t)
-           ("*Rubocopfmt Errors*" :noselect t))))
 
 ;;; ========================================
 ;;; COMPLETION, SEARCH & NAVIGATION
@@ -278,22 +263,20 @@
          ("C-c p :" . cape-emoji))
   :commands cape-history cape-elisp-symbol cape-elisp-block
   :init
-  (dolist (func '(cape-dabbrev cape-file cape-elisp-symbol cape-elisp-block cape-keyword))
+  (dolist (func '(cape-dabbrev cape-file cape-elisp-block cape-keyword))
     (add-to-list 'completion-at-point-functions func))
-  (add-hook 'emacs-lisp-mode-map-hook
+  (add-hook 'emacs-lisp-mode-hook
             (lambda ()
-              (add-to-list 'completion-at-point-functions #'cape-file)
-              (add-to-list 'completion-at-point-functions #'cape-elisp-symbol)
-              (add-to-list 'completion-at-point-functions #'cape-elisp-block))))
+              (add-hook 'completion-at-point-functions #'cape-elisp-symbol nil t))))
 
 (use-package kind-icon
+  :after corfu
+  :functions kind-icon-margin-formatter
   :custom
   (kind-icon-use-icons nil)
   (kind-icon-default-face 'corfu-default) ; to compute blended backgrounds correctly
-  :commands kind-icon-margin-formatter
   :config
-  (with-eval-after-load 'corfu
-    (add-to-list 'corfu-margin-formatters #'kind-icon-margin-formatter)))
+  (add-to-list 'corfu-margin-formatters #'kind-icon-margin-formatter))
 
 (use-package dabbrev
   ;; Swap M-/ and C-M-/
@@ -320,7 +303,13 @@
          ("C-c e" . consult-flycheck)))
 
 ;; GitHub issue/PR URL copy using gh CLI
-(require 'gh-copy-url)
+(dolist (cmd '(gh-copy-url-issue-assigned
+               gh-copy-url-issue-authored
+               gh-copy-url-issue-mentioned
+               gh-copy-url-pr-authored
+               gh-copy-url-pr-review-requested
+               gh-copy-url-pr-assigned))
+  (autoload cmd "gh-copy-url" nil t))
 
 (use-package embark
   :bind
@@ -366,14 +355,14 @@
                           buffer-read-only)
                 ;; When read-only-mode is enabled, view-mode is also automatically
                 ;; enabled due to view-read-only=t
-                (read-only-mode 1))))
+                (read-only-mode 1)))))
 
-  (defun my/view-mode-make-writable (&rest _)
-    "Undo the default read-only state set by the `find-file-hook' above.
+(defun my/view-mode-make-writable (&rest _)
+  "Undo the default read-only state set by the `find-file-hook' above.
 Only acts when `view-mode' is on, so buffers that are read-only for a
 real reason (unwritable files, revision buffers) are left alone."
-    (when (and buffer-read-only (bound-and-true-p view-mode))
-      (read-only-mode -1))))
+  (when (and buffer-read-only (bound-and-true-p view-mode))
+    (read-only-mode -1)))
 
 ;; Ediff compares files to edit them, so keep its file buffers writable.
 (use-package ediff
@@ -418,8 +407,10 @@ real reason (unwritable files, revision buffers) are left alone."
 (use-package rainbow-delimiters :hook (prog-mode . rainbow-delimiters-mode))
 
 ;;; Input Method
+(declare-function skk-mode "skk")
 (defun my/skk-mode-unless-view-mode ()
-  "Toggle `skk-mode'. In `view-mode' and Magit buffers, only allow turning SKK off."
+  "Toggle `skk-mode'.
+In `view-mode' and Magit buffers, only allow turning SKK off."
   (interactive)
   (cond
    ((bound-and-true-p skk-mode) (skk-mode -1))
@@ -520,11 +511,11 @@ real reason (unwritable files, revision buffers) are left alone."
   (auth-source-pick-first-password :host "api.openai.com" :user "apikey"))
 
 ;;; Posframe IME Input - IME-friendly input dialog
-;; General-purpose posframe input
-(require 'posframe-ime-input)
-;; Enable SKK integration
-(require 'posframe-ime-skk)
-(posframe-ime-skk-enable)
+(declare-function posframe-ime-skk-enable "posframe-ime-skk")
+(with-eval-after-load 'posframe-ime-input
+  (require 'posframe-ime-skk)
+  (posframe-ime-skk-enable))
+(autoload 'posframe-ime-input-force-quit "posframe-ime-input" nil t)
 (bind-key "C-c C-g" #'posframe-ime-input-force-quit)
 
 ;;; Claude Code IDE
@@ -546,11 +537,13 @@ real reason (unwritable files, revision buffers) are left alone."
 ;; Dependencies
 (use-package shell-maker
   :straight (:type git :host github :repo "xenodium/shell-maker")
+  :defer t
   :custom
   (shell-maker-prompt-before-killing-buffer nil))
 
 (use-package acp
-  :straight (:type git :host github :repo "xenodium/acp.el"))
+  :straight (:type git :host github :repo "xenodium/acp.el")
+  :defer t)
 
 ;; Agent Shell with OpenAI Codex support
 (use-package agent-shell
@@ -625,6 +618,7 @@ real reason (unwritable files, revision buffers) are left alone."
 ;;; flycheck
 (use-package flycheck
   :diminish flycheck-mode
+  :commands flycheck-mode
   :autoload flycheck-add-mode flycheck-add-next-checker
   :init
   ;; *scratch* has no checker that can run
@@ -776,7 +770,8 @@ real reason (unwritable files, revision buffers) are left alone."
 (use-package rubocopfmt :hook (ruby-ts-mode . rubocopfmt-mode))
 (use-package projectile-rails
   :after (ruby-ts-mode projectile)
-  :definitions projectile-rails-mode-map
+  :defines projectile-rails-mode-map
+  :functions projectile-rails-global-mode
   :bind (:map projectile-rails-mode-map
               ("C-c r" . hydra-projectile-rails/body)
               ("C-c f" . hydra-projectile-rails-find/body))
@@ -900,6 +895,7 @@ real reason (unwritable files, revision buffers) are left alone."
 (use-package prisma-ts-mode
   :mode (("\\.prisma\\'" . prisma-ts-mode))
   :hook (prisma-ts-mode . eglot-ensure)
+  :defines eglot-server-programs
   :ensure-system-package (prisma-language-server . "npm install -g @prisma/language-server")
   :init
   (with-eval-after-load 'eglot
@@ -926,22 +922,6 @@ real reason (unwritable files, revision buffers) are left alone."
                          (indent-tabs-mode t)))
   :init
   (put 'lsp-sqls-workspace-config-path 'safe-local-variable 'stringp))
-
-;;; Scheme
-(defconst scheme-program-name "gosh -i")
-(autoload 'scheme-mode "cmuscheme" "Major mode for Scheme." t)
-(autoload 'run-scheme "cmuscheme" "Run an inferior Scheme process." t)
-(defun scheme-other-window ()
-  "Run scheme on other window."
-  (interactive)
-  (switch-to-buffer-other-window
-   (get-buffer-create "*scheme*"))
-  (run-scheme scheme-program-name))
-
-(defun scheme-mode-setup ()
-  "Set up scheme mode."
-  (local-set-key (kbd "C-c s") 'scheme-other-window))
-(add-hook 'scheme-mode-hook 'scheme-mode-setup)
 
 ;;; ========================================
 ;;; INFRASTRUCTURE & TOOLS
