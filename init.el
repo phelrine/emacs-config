@@ -526,6 +526,8 @@ In `view-mode' and Magit buffers, only allow turning SKK off."
   :defer t
   :commands claude-code-ide-menu
   :bind ("C-c C-'" . claude-code-ide-menu)
+  :custom
+  (claude-code-ide-config-external-prompt-display 'window)
   :config
   (setq claude-code-ide-terminal-backend 'ghostel)
   (claude-code-ide-emacs-tools-setup)

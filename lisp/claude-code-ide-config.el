@@ -137,14 +137,117 @@ has no other way to know which terminal it came from.")
                  "\\[claude-code-ide-external-prompt-finish]: back to CLI unsent    "
                  "\\[claude-code-ide-external-prompt-abort]: discard"))))
 
+(defvar-local claude-code-ide-external-prompt--snapshot nil
+  "Frozen copy of this session buffer shown while its prompt is edited.")
+
+(defun claude-code-ide-external-prompt--freeze (session-buffer)
+  "Show a frozen copy of SESSION-BUFFER in its window.
+While `emacsclient' holds the terminal the CLI draws only \"Waiting for
+Emacs...\"; the copy keeps the conversation readable meanwhile."
+  (when-let* ((win (get-buffer-window session-buffer t)))
+    (let ((snap (get-buffer-create
+                 (format " *%s snapshot*" (buffer-name session-buffer))))
+          (start (window-start win))
+          (pt (window-point win))
+          (dedicated (window-dedicated-p win)))
+      (with-current-buffer snap
+        (let ((inhibit-read-only t))
+          (erase-buffer)
+          (insert-buffer-substring session-buffer)
+          ;; The terminal cursor sits on the CLI's input line; from there
+          ;; down is the prompt being edited elsewhere, so drop it.
+          (goto-char pt)
+          (delete-region (line-beginning-position) (point-max)))
+        (setq header-line-format
+              (propertize (format-time-string
+                           " Snapshot taken %H:%M:%S -- the live session returns when the prompt is finished ")
+                          'face '(:inherit warning :inverse-video t)))
+        ;; The terminal's look lives in these, not in the text.
+        (dolist (var '(truncate-lines face-remapping-alist line-spacing
+                       cursor-type left-margin-width right-margin-width
+                       left-fringe-width right-fringe-width
+                       show-trailing-whitespace auto-hscroll-mode))
+          (set (make-local-variable var) (buffer-local-value var session-buffer)))
+        (setq-local global-hl-line-mode nil)
+        (setq-local cursor-in-non-selected-windows nil)
+        (setq buffer-read-only t))
+      (set-window-dedicated-p win nil)
+      (set-window-buffer win snap)
+      (set-window-start win start t)
+      ;; Line start, not the cut point: the end of a full-width line
+      ;; would make the window scroll sideways.
+      (set-window-point win (with-current-buffer snap
+                              (goto-char (point-max))
+                              (line-beginning-position)))
+      (set-window-hscroll win 0)
+      (set-window-dedicated-p win dedicated)
+      (with-current-buffer session-buffer
+        (setq claude-code-ide-external-prompt--snapshot snap)))))
+
+(defun claude-code-ide-external-prompt--thaw (session-buffer)
+  "Put SESSION-BUFFER back where its frozen copy was shown."
+  (when-let* ((snap (and (buffer-live-p session-buffer)
+                         (buffer-local-value
+                          'claude-code-ide-external-prompt--snapshot
+                          session-buffer))))
+    (dolist (win (get-buffer-window-list snap nil t))
+      (let ((dedicated (window-dedicated-p win)))
+        (set-window-dedicated-p win nil)
+        (set-window-buffer win session-buffer)
+        (set-window-dedicated-p win dedicated)))
+    (kill-buffer snap)
+    (with-current-buffer session-buffer
+      (setq claude-code-ide-external-prompt--snapshot nil))))
+
+(defun claude-code-ide-external-prompt--session-buffer (buffer)
+  "Return the session buffer the prompt in BUFFER belongs to."
+  (when-let* ((session (buffer-local-value
+                        'claude-code-ide-external-prompt--session buffer)))
+    (claude-code-ide-mcp-session-buffer session)))
+
+(defun claude-code-ide-external-prompt--session-window (buffer)
+  "Return the window showing the session BUFFER's prompt belongs to."
+  (when-let* ((session-buffer (claude-code-ide-external-prompt--session-buffer buffer)))
+    (or (get-buffer-window session-buffer t)
+        (when-let* ((snap (buffer-local-value
+                           'claude-code-ide-external-prompt--snapshot
+                           session-buffer)))
+          (get-buffer-window snap t)))))
+
 (defun claude-code-ide-external-prompt--show-window (buffer)
-  "Show BUFFER along the bottom of the current frame and select it."
-  (when-let* ((win (display-buffer buffer
-                                  '((display-buffer-in-side-window)
-                                    (side . bottom)
-                                    (slot . 1)
-                                    (window-height . 12)))))
-    (select-window win)))
+  "Show BUFFER split below its session's window and select it.
+Falls back to the bottom of the frame when the session is not visible."
+  (let* ((session-win (claude-code-ide-external-prompt--session-window buffer))
+         (side (and session-win (window-parameter session-win 'window-side)))
+         (action
+          (cond
+           ;; Side windows cannot be split; stack another slot under it.
+           (side `((display-buffer-in-side-window)
+                   (side . ,side)
+                   (slot . ,(1+ (or (window-parameter session-win 'window-slot) 0)))
+                   (window-height . 12)
+                   (inhibit-same-window . t)))
+           (session-win `((display-buffer-in-direction)
+                          (window . ,session-win)
+                          (direction . below)
+                          (window-height . 12)))
+           (t '((display-buffer-in-side-window)
+                (side . bottom)
+                (slot . 1)
+                (window-height . 12))))))
+    (when-let* ((win (display-buffer buffer action)))
+      ;; The split shrinks the frozen copy; keep its last line at the
+      ;; bottom like the terminal would, instead of recentring on point.
+      (when (and (window-live-p session-win)
+                 (not (eq (window-buffer session-win)
+                          (claude-code-ide-external-prompt--session-buffer buffer))))
+        (with-selected-window session-win
+          (goto-char (point-max))
+          (skip-chars-backward " \t\n")
+          (beginning-of-line)
+          (set-window-hscroll session-win 0)
+          (recenter -1 t)))
+      (select-window win))))
 
 (defun claude-code-ide-external-prompt--show-posframe (buffer)
   "Float BUFFER in a focused child frame, caret after the existing draft."
@@ -200,14 +303,22 @@ on every file any `emacsclient' opened landed in the posframe."
     (apply orig-fun next-buffer args)))
 
 (defun claude-code-ide-external-prompt--hide (buffer)
-  "Take BUFFER's child frame down and hand focus back to the main frame."
-  (when (and (eq claude-code-ide-config-external-prompt-display 'posframe)
-             (fboundp 'posframe-delete))
-    (posframe-delete buffer)
-    (when-let* ((main (seq-find (lambda (frame)
-                                 (not (frame-parameter frame 'parent-frame)))
-                               (frame-list))))
-      (select-frame-set-input-focus main))))
+  "Take BUFFER's child frame or window down and hand focus back."
+  (if (eq claude-code-ide-config-external-prompt-display 'posframe)
+      (when (fboundp 'posframe-delete)
+        (posframe-delete buffer)
+        (when-let* ((main (seq-find (lambda (frame)
+                                     (not (frame-parameter frame 'parent-frame)))
+                                   (frame-list))))
+          (select-frame-set-input-focus main)))
+    (let ((session-win (claude-code-ide-external-prompt--session-window buffer)))
+      (dolist (win (get-buffer-window-list buffer nil t))
+        (unless (eq win (frame-root-window (window-frame win)))
+          (delete-window win)))
+      (claude-code-ide-external-prompt--thaw
+       (claude-code-ide-external-prompt--session-buffer buffer))
+      (when (window-live-p session-win)
+        (select-window session-win)))))
 
 (defun claude-code-ide-external-prompt--ensure-editable ()
   "Exempt the CLI's prompt file from the global read-only-by-default rule.
@@ -229,9 +340,12 @@ it lands after the rule it overrides."
   (when (and buffer-file-name (buffer-modified-p))
     (save-buffer))
   ;; Down before the handover: the CLI redraws as soon as the client is
-  ;; released, and would do it underneath a stale child frame.
-  (claude-code-ide-external-prompt--hide (current-buffer))
-  (server-edit))
+  ;; released, and would do it underneath a stale child frame.  Hiding
+  ;; moves the selection, so `server-edit' needs this buffer made current.
+  (let ((buffer (current-buffer)))
+    (claude-code-ide-external-prompt--hide buffer)
+    (with-current-buffer buffer
+      (server-edit))))
 
 (defun claude-code-ide-external-prompt-abort ()
   "Hand the file back untouched, discarding whatever was typed here.
@@ -244,8 +358,10 @@ a conversion."
   (interactive)
   (when buffer-file-name
     (revert-buffer t t t))
-  (claude-code-ide-external-prompt--hide (current-buffer))
-  (server-edit))
+  (let ((buffer (current-buffer)))
+    (claude-code-ide-external-prompt--hide buffer)
+    (with-current-buffer buffer
+      (server-edit))))
 
 (defun claude-code-ide-external-prompt-finish-and-send ()
   "Hand this file back to the CLI and submit it."
@@ -271,6 +387,8 @@ unchanged.  SESSION defaults to the one owning the current buffer."
               (buffer (claude-code-ide-mcp-session-buffer target)))
         (progn
           (setq claude-code-ide-external-prompt--pending-session target)
+          (unless (eq claude-code-ide-config-external-prompt-display 'posframe)
+            (claude-code-ide-external-prompt--freeze buffer))
           (with-current-buffer buffer
             (claude-code-ide-config--send-ctrl "g")))
       (user-error "No Claude Code session for this buffer"))))
