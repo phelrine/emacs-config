@@ -23,9 +23,48 @@
 (require 'claude-code-ide-transient)
 (require 'posframe)
 (require 'mise-env)
+(require 'claude-code-ide-ghostel)
 ;; For `server-edit' and `server-switch-buffer': the CLI's external-editor
 ;; key reaches Emacs through the server, and we take over how it displays.
 (require 'server)
+
+;;; CLI Contract
+
+;; Everything below that depends on how the Claude Code CLI behaves, as
+;; opposed to how Emacs or the terminal backend does.  When a CLI update
+;; breaks something here, start with these.
+
+(defconst claude-code-ide-config--cli-external-editor-key "g"
+  "Control key bound to the CLI's `chat:externalEditor' action.
+Pressing it makes the CLI write its input line to a temp file, run
+$EDITOR on it, and read the file back once $EDITOR exits.")
+
+(defconst claude-code-ide-config--cli-verbose-key "o"
+  "Control key the CLI uses to toggle its verbose transcript view.")
+
+(defconst claude-code-ide-config--external-prompt-file-regexp
+  "/claude-prompt-[^/]*\\.md\\'"
+  "Match the temp file the CLI hands to $EDITOR for its input line.")
+
+(defconst claude-code-ide-config--cli-idle-title-glyph "✳"
+  "Glyph the CLI prefixes to its terminal title while idle.
+Any other leading glyph is a spinner frame, meaning it is working.")
+
+(defconst claude-code-ide-config--cli-session-state-file "sessions/%d.json"
+  "Per-process state file, relative to a Claude config dir, keyed by pid.")
+
+(defconst claude-code-ide-config--cli-session-id-key "sessionId"
+  "Key holding the session id in the per-process state file.")
+
+(defconst claude-code-ide-config--cli-transcript-glob "../projects/*/%s.jsonl"
+  "Transcript path for a session id, relative to the state file's directory.")
+
+(defconst claude-code-ide-config--cli-recap-subtype "away_summary"
+  "Transcript `system' entry subtype holding the CLI's session recap.")
+
+(defconst claude-code-ide-config--cli-recap-hint-regexp
+  " *([^()]*recaps in /config)\\'"
+  "Match the settings hint the CLI appends to each recap.")
 
 ;;; C-o Terminal Keybinding
 
@@ -45,13 +84,12 @@ see it."
                (fboundp 'eat-term-send-string))
       (eat-term-send-string eat-terminal (string (- (aref letter 0) ?a -1)))))
    ((eq claude-code-ide-terminal-backend 'ghostel)
-    (when (fboundp 'ghostel-send-key)
-      (ghostel-send-key letter "ctrl")))))
+    (claude-code-ide-ghostel-send-ctrl letter))))
 
 (defun claude-code-ide-send-c-o ()
   "Send C-o directly to the terminal in Claude Code IDE buffer."
   (interactive)
-  (claude-code-ide-config--send-ctrl "o"))
+  (claude-code-ide-config--send-ctrl claude-code-ide-config--cli-verbose-key))
 
 ;;; Prompt Input
 
@@ -103,10 +141,6 @@ costs nothing."
   :type '(cons integer integer)
   :group 'claude-code-ide)
 
-(defconst claude-code-ide-config--external-prompt-file-regexp
-  "/claude-prompt-[^/]*\\.md\\'"
-  "Match the temp file the CLI hands to $EDITOR for its input line.")
-
 (defvar claude-code-ide-external-prompt--pending-session nil
   "Session whose external edit we are waiting for Emacs to be handed.
 Set when C-g is pressed and consumed by the temp file's buffer, which
@@ -137,68 +171,6 @@ has no other way to know which terminal it came from.")
                  "\\[claude-code-ide-external-prompt-finish]: back to CLI unsent    "
                  "\\[claude-code-ide-external-prompt-abort]: discard"))))
 
-(defvar-local claude-code-ide-external-prompt--snapshot nil
-  "Frozen copy of this session buffer shown while its prompt is edited.")
-
-(defun claude-code-ide-external-prompt--freeze (session-buffer)
-  "Show a frozen copy of SESSION-BUFFER in its window.
-While `emacsclient' holds the terminal the CLI draws only \"Waiting for
-Emacs...\"; the copy keeps the conversation readable meanwhile."
-  (when-let* ((win (get-buffer-window session-buffer t)))
-    (let ((snap (get-buffer-create
-                 (format " *%s snapshot*" (buffer-name session-buffer))))
-          (start (window-start win))
-          (pt (window-point win))
-          (dedicated (window-dedicated-p win)))
-      (with-current-buffer snap
-        (let ((inhibit-read-only t))
-          (erase-buffer)
-          (insert-buffer-substring session-buffer)
-          ;; The terminal cursor sits on the CLI's input line; from there
-          ;; down is the prompt being edited elsewhere, so drop it.
-          (goto-char pt)
-          (delete-region (line-beginning-position) (point-max)))
-        (setq header-line-format
-              (propertize (format-time-string
-                           " Snapshot taken %H:%M:%S -- the live session returns when the prompt is finished ")
-                          'face '(:inherit warning :inverse-video t)))
-        ;; The terminal's look lives in these, not in the text.
-        (dolist (var '(truncate-lines face-remapping-alist line-spacing
-                       cursor-type left-margin-width right-margin-width
-                       left-fringe-width right-fringe-width
-                       show-trailing-whitespace auto-hscroll-mode))
-          (set (make-local-variable var) (buffer-local-value var session-buffer)))
-        (setq-local global-hl-line-mode nil)
-        (setq-local cursor-in-non-selected-windows nil)
-        (setq buffer-read-only t))
-      (set-window-dedicated-p win nil)
-      (set-window-buffer win snap)
-      (set-window-start win start t)
-      ;; Line start, not the cut point: the end of a full-width line
-      ;; would make the window scroll sideways.
-      (set-window-point win (with-current-buffer snap
-                              (goto-char (point-max))
-                              (line-beginning-position)))
-      (set-window-hscroll win 0)
-      (set-window-dedicated-p win dedicated)
-      (with-current-buffer session-buffer
-        (setq claude-code-ide-external-prompt--snapshot snap)))))
-
-(defun claude-code-ide-external-prompt--thaw (session-buffer)
-  "Put SESSION-BUFFER back where its frozen copy was shown."
-  (when-let* ((snap (and (buffer-live-p session-buffer)
-                         (buffer-local-value
-                          'claude-code-ide-external-prompt--snapshot
-                          session-buffer))))
-    (dolist (win (get-buffer-window-list snap nil t))
-      (let ((dedicated (window-dedicated-p win)))
-        (set-window-dedicated-p win nil)
-        (set-window-buffer win session-buffer)
-        (set-window-dedicated-p win dedicated)))
-    (kill-buffer snap)
-    (with-current-buffer session-buffer
-      (setq claude-code-ide-external-prompt--snapshot nil))))
-
 (defun claude-code-ide-external-prompt--session-buffer (buffer)
   "Return the session buffer the prompt in BUFFER belongs to."
   (when-let* ((session (buffer-local-value
@@ -209,10 +181,7 @@ Emacs...\"; the copy keeps the conversation readable meanwhile."
   "Return the window showing the session BUFFER's prompt belongs to."
   (when-let* ((session-buffer (claude-code-ide-external-prompt--session-buffer buffer)))
     (or (get-buffer-window session-buffer t)
-        (when-let* ((snap (buffer-local-value
-                           'claude-code-ide-external-prompt--snapshot
-                           session-buffer)))
-          (get-buffer-window snap t)))))
+        (claude-code-ide-ghostel-snapshot-window session-buffer))))
 
 (defun claude-code-ide-external-prompt--show-window (buffer)
   "Show BUFFER split below its session's window and select it.
@@ -236,17 +205,7 @@ Falls back to the bottom of the frame when the session is not visible."
                 (slot . 1)
                 (window-height . 12))))))
     (when-let* ((win (display-buffer buffer action)))
-      ;; The split shrinks the frozen copy; keep its last line at the
-      ;; bottom like the terminal would, instead of recentring on point.
-      (when (and (window-live-p session-win)
-                 (not (eq (window-buffer session-win)
-                          (claude-code-ide-external-prompt--session-buffer buffer))))
-        (with-selected-window session-win
-          (goto-char (point-max))
-          (skip-chars-backward " \t\n")
-          (beginning-of-line)
-          (set-window-hscroll session-win 0)
-          (recenter -1 t)))
+      (claude-code-ide-ghostel-align-snapshot session-win)
       (select-window win))))
 
 (defun claude-code-ide-external-prompt--show-posframe (buffer)
@@ -315,7 +274,7 @@ on every file any `emacsclient' opened landed in the posframe."
       (dolist (win (get-buffer-window-list buffer nil t))
         (unless (eq win (frame-root-window (window-frame win)))
           (delete-window win)))
-      (claude-code-ide-external-prompt--thaw
+      (claude-code-ide-ghostel-thaw
        (claude-code-ide-external-prompt--session-buffer buffer))
       (when (window-live-p session-win)
         (select-window session-win)))))
@@ -387,10 +346,12 @@ unchanged.  SESSION defaults to the one owning the current buffer."
               (buffer (claude-code-ide-mcp-session-buffer target)))
         (progn
           (setq claude-code-ide-external-prompt--pending-session target)
-          (unless (eq claude-code-ide-config-external-prompt-display 'posframe)
-            (claude-code-ide-external-prompt--freeze buffer))
+          (when (and (eq claude-code-ide-config-external-prompt-display 'window)
+                     (eq claude-code-ide-terminal-backend 'ghostel))
+            (claude-code-ide-ghostel-freeze buffer))
           (with-current-buffer buffer
-            (claude-code-ide-config--send-ctrl "g")))
+            (claude-code-ide-config--send-ctrl
+             claude-code-ide-config--cli-external-editor-key)))
       (user-error "No Claude Code session for this buffer"))))
 
 (defun claude-code-ide-config--setup-session-buffer (buffer-and-process)
@@ -504,21 +465,17 @@ free to win."
 
 ;; The CLI keeps the terminal title (OSC 0/2) set to a summary of the
 ;; conversation, prefixed with ✳ while idle and a spinner glyph while
-;; working.  claude-code-ide stops ghostel from renaming the buffer after
-;; it, but ghostel still records the title in `ghostel--title', so the
-;; session list can show what each instance is doing.
-
-(defvar ghostel--title)
+;; working, so the session list can show what each instance is doing.
 
 (defun claude-code-ide-config--session-title (session)
   "Return SESSION's terminal title as (STATE . TEXT), or nil.
 STATE is `idle', `busy', or nil when the title carries no glyph."
   (when-let* ((buffer (claude-code-ide-mcp-session-buffer session))
-              ((buffer-live-p buffer))
-              ((buffer-local-boundp 'ghostel--title buffer))
-              (title (buffer-local-value 'ghostel--title buffer)))
+              (title (claude-code-ide-ghostel-title buffer)))
     (if (string-match "\\`\\([^[:alnum:][:space:]]\\) +" title)
-        (cons (if (equal (match-string 1 title) "✳") 'idle 'busy)
+        (cons (if (equal (match-string 1 title)
+                         claude-code-ide-config--cli-idle-title-glyph)
+                  'idle 'busy)
               (substring title (match-end 0)))
       (cons nil title))))
 
@@ -555,16 +512,11 @@ repository's mise environment can point a session at its own profile."
                          (list (expand-file-name dir)))
                        (directory-files "~" t "\\`\\.claude\\(?:-.+\\)?\\'")))))
 
-(defvar ghostel--pid)
-
 (defun claude-code-ide-config--terminal-pid (buffer)
-  "Return the pid of the CLI process running in terminal BUFFER, or nil.
-ghostel's native process object has no `process-id', so its buffer
-records the pid in `ghostel--pid' instead."
+  "Return the pid of the CLI process running in terminal BUFFER, or nil."
   (or (when-let* ((process (get-buffer-process buffer)))
         (process-id process))
-      (when (buffer-local-boundp 'ghostel--pid buffer)
-        (buffer-local-value 'ghostel--pid buffer))))
+      (claude-code-ide-ghostel-pid buffer)))
 
 (defun claude-code-ide-config--session-transcript (session)
   "Return the transcript file of the CLI running in SESSION, or nil."
@@ -574,15 +526,17 @@ records the pid in `ghostel--pid' instead."
               (state-file
                (seq-find #'file-readable-p
                          (mapcar (lambda (dir)
-                                   (expand-file-name (format "sessions/%d.json" pid) dir))
+                                   (expand-file-name
+                                    (format claude-code-ide-config--cli-session-state-file pid)
+                                    dir))
                                  (claude-code-ide-config--claude-config-dirs))))
               (session-id (ignore-errors
-                            (gethash "sessionId"
+                            (gethash claude-code-ide-config--cli-session-id-key
                                      (with-temp-buffer
                                        (insert-file-contents state-file)
                                        (json-parse-buffer))))))
     (car (file-expand-wildcards
-          (expand-file-name (format "../projects/*/%s.jsonl" session-id)
+          (expand-file-name (format claude-code-ide-config--cli-transcript-glob session-id)
                             (file-name-directory state-file))))))
 
 (defvar claude-code-ide-config--recap-cache (make-hash-table :test #'equal)
@@ -598,15 +552,16 @@ records the pid in `ghostel--pid' instead."
              (with-temp-buffer
                ;; Transcripts grow to megabytes; let grep pick the lines.
                (when (eql 0 (call-process "grep" nil t nil "-F"
-                                          "\"subtype\":\"away_summary\"" file))
+                                          (format "\"subtype\":\"%s\""
+                                                  claude-code-ide-config--cli-recap-subtype)
+                                          file))
                  (goto-char (point-max))
                  (forward-line -1)
                  (when-let* ((entry (ignore-errors (json-parse-buffer)))
                              (content (gethash "content" entry)))
-                   ;; Drop the CLI's "(turn off recaps in /config)" hint.
                    (string-trim
                     (replace-regexp-in-string
-                     " *([^()]*recaps in /config)\\'" "" content)))))))
+                     claude-code-ide-config--cli-recap-hint-regexp "" content)))))))
         (puthash file (cons mtime recap) claude-code-ide-config--recap-cache)
         recap))))
 
