@@ -164,6 +164,8 @@ has no other way to know which terminal it came from.")
   (setq claude-code-ide-external-prompt--session
         (prog1 claude-code-ide-external-prompt--pending-session
           (setq claude-code-ide-external-prompt--pending-session nil)))
+  ;; Typing usually continues the draft; the window shows buffer point.
+  (goto-char (point-max))
   (setq header-line-format
         (substitute-command-keys
          (concat "\\<claude-code-ide-external-prompt-mode-map>"
@@ -241,7 +243,12 @@ Falls back to the bottom of the frame when the session is not visible."
   "Display BUFFER as `claude-code-ide-config-external-prompt-display' asks."
   (if (eq claude-code-ide-config-external-prompt-display 'posframe)
       (claude-code-ide-external-prompt--show-posframe buffer)
-    (claude-code-ide-external-prompt--show-window buffer)))
+    (claude-code-ide-external-prompt--show-window buffer))
+  ;; SKK's cursor colour goes through ccc, which repaints only from
+  ;; `post-command-hook'; the server shows this buffer outside any
+  ;; command, so the colour would lag until the first keystroke.
+  (when (fboundp 'ccc-update-buffer-local-frame-params)
+    (ccc-update-buffer-local-frame-params)))
 
 (defun claude-code-ide-external-prompt--switch-buffer (orig-fun &optional next-buffer &rest args)
   "Around `server-switch-buffer': show the CLI's prompt file our own way.
