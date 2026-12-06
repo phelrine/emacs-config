@@ -85,6 +85,32 @@
           (should-not (claude-code-ide-sessions-test--git-info dir)))
       (delete-directory dir t))))
 
+(ert-deftest claude-code-ide-sessions-test-git-info-detached-head ()
+  (let ((dir (file-truename (make-temp-file "ccis-detached" t))))
+    (unwind-protect
+        (progn
+          (claude-code-ide-sessions-test--git dir "init" "-q" "-b" "main")
+          (claude-code-ide-sessions-test--git dir "commit" "-q" "--allow-empty" "-m" "x")
+          (claude-code-ide-sessions-test--git dir "checkout" "-q" "--detach")
+          (should (string-match-p "\\`[0-9a-f]\\{7,\\}\\'"
+                                  (plist-get (claude-code-ide-sessions-test--git-info dir)
+                                             :branch))))
+      (delete-directory dir t))))
+
+(ert-deftest claude-code-ide-sessions-test-git-info-missing-dir ()
+  (let ((dir (expand-file-name "ccis-gone" (make-temp-file "ccis-parent" t))))
+    (should-not (claude-code-ide-sessions-test--git-info dir))))
+
+(ert-deftest claude-code-ide-sessions-test-context-missing-dir-retries ()
+  (claude-code-ide-sessions-test--with-cache
+    (let* ((dir (expand-file-name "ccis-gone/" (make-temp-file "ccis-parent" t)))
+           (session (make-claude-code-ide-mcp-session :project-dir dir)))
+      (should-not (claude-code-ide-sessions-context session))
+      (with-timeout (5 (error "lookup did not finish"))
+        (while (gethash dir claude-code-ide-sessions--git-pending)
+          (accept-process-output nil 0.05)))
+      (should (gethash dir claude-code-ide-sessions--git-cache)))))
+
 (ert-deftest claude-code-ide-sessions-test-context-merges-extensions ()
   (claude-code-ide-sessions-test--with-cache
     (let ((session (make-claude-code-ide-mcp-session :project-dir "/r/"))
@@ -196,6 +222,36 @@ Titles are idle \"Fix bug\" and recaps \"did X\" for every session."
       (should (timerp timer))
       (kill-buffer "*Claude Sessions*")
       (should-not (memq timer timer-list)))))
+
+(ert-deftest claude-code-ide-sessions-test-timer-restarts-when-shown ()
+  (claude-code-ide-sessions-test--with-sessions
+    (claude-code-ide-sessions-dashboard)
+    (with-current-buffer "*Claude Sessions*"
+      (claude-code-ide-sessions--stop-timer)
+      (should (memq #'claude-code-ide-sessions--on-shown window-buffer-change-functions))
+      (claude-code-ide-sessions--on-shown (selected-window))
+      (should (timerp claude-code-ide-sessions--timer)))))
+
+(ert-deftest claude-code-ide-sessions-test-refresh-keeps-other-window-row ()
+  (claude-code-ide-sessions-test--with-sessions
+    (claude-code-ide-sessions-dashboard)
+    (let* ((buffer (get-buffer "*Claude Sessions*"))
+           (other (split-window)))
+      (unwind-protect
+          (progn
+            (set-window-buffer other buffer)
+            (switch-to-buffer (get-buffer-create "*scratch*"))
+            (should-not (eq (selected-window) other))
+            (let ((id (with-current-buffer buffer
+                        (goto-char (point-min))
+                        (forward-line 1)
+                        (set-window-point other (point))
+                        (tabulated-list-get-id))))
+              (should id)
+              (with-current-buffer buffer
+                (claude-code-ide-sessions--refresh)
+                (should (eq (tabulated-list-get-id (window-point other)) id)))))
+        (delete-window other)))))
 
 (ert-deftest claude-code-ide-sessions-test-kill-confirms ()
   (claude-code-ide-sessions-test--with-sessions

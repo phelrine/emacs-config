@@ -68,32 +68,48 @@ is told apart by its git dir differing from the common one, and its
 (defun claude-code-ide-sessions--git-info-async (dir callback)
   "Look up the git information of DIR and pass it to CALLBACK.
 CALLBACK receives the plist of `claude-code-ide-sessions--parse-git-info',
-or nil when DIR is not inside a git repository."
-  (let ((buffer (generate-new-buffer " *claude-code-ide-sessions git*"))
-        (default-directory (file-name-as-directory (expand-file-name dir))))
-    (make-process
-     :name "claude-code-ide-sessions-git"
-     :buffer buffer
-     :stderr (get-buffer-create " *claude-code-ide-sessions git stderr*")
-     :noquery t
-     :connection-type 'pipe
-     :command (list "git" "rev-parse" "--path-format=absolute"
-                    "--show-toplevel" "--git-common-dir" "--absolute-git-dir"
-                    "--abbrev-ref" "HEAD" "--short" "HEAD")
-     :sentinel
-     (lambda (process _event)
-       (unless (process-live-p process)
-         (let ((lines (with-current-buffer buffer
-                        (split-string (buffer-string) "\n" t))))
+or nil when DIR is not inside a git repository, no longer exists, or git
+cannot be run.  CALLBACK is always called later, never from within this
+call."
+  (let ((dir (file-name-as-directory (expand-file-name dir))))
+    (if (not (file-directory-p dir))
+        (run-at-time 0 nil callback nil)
+      (let* ((default-directory dir)
+             (buffer (generate-new-buffer " *claude-code-ide-sessions git*"))
+             ;; git's complaints outside a repository are expected; drop them.
+             (stderr (make-pipe-process :name "claude-code-ide-sessions-git-stderr"
+                                        :noquery t :filter #'ignore :sentinel #'ignore)))
+        (condition-case nil
+            (make-process
+             :name "claude-code-ide-sessions-git"
+             :buffer buffer
+             :stderr stderr
+             :noquery t
+             :connection-type 'pipe
+             ;; The full HEAD comes before --abbrev-ref, which sticks to
+             ;; every later argument.
+             :command (list "git" "rev-parse" "--path-format=absolute"
+                            "--show-toplevel" "--git-common-dir" "--absolute-git-dir"
+                            "HEAD" "--abbrev-ref" "HEAD")
+             :sentinel
+             (lambda (process _event)
+               (unless (process-live-p process)
+                 (let ((lines (with-current-buffer buffer
+                                (split-string (buffer-string) "\n" t))))
+                   (kill-buffer buffer)
+                   (delete-process stderr)
+                   (funcall callback
+                            (when (and (eql 0 (process-exit-status process))
+                                       (= (length lines) 5))
+                              (pcase-let ((`(,toplevel ,common ,git-dir ,sha ,branch) lines))
+                                (claude-code-ide-sessions--parse-git-info
+                                 toplevel common git-dir
+                                 (if (equal branch "HEAD") "" branch)
+                                 (substring sha 0 (min 7 (length sha)))))))))))
+          (error
            (kill-buffer buffer)
-           (funcall callback
-                    (when (and (eql 0 (process-exit-status process))
-                               (= (length lines) 5))
-                      (pcase-let ((`(,toplevel ,common ,git-dir ,branch ,sha) lines))
-                        (claude-code-ide-sessions--parse-git-info
-                         toplevel common git-dir
-                         (if (equal branch "HEAD") "" branch)
-                         sha))))))))))
+           (delete-process stderr)
+           (run-at-time 0 nil callback nil)))))))
 
 (defun claude-code-ide-sessions--refresh-git-info (dir)
   "Start looking up DIR's git information unless a lookup is running."
@@ -195,9 +211,28 @@ Sessions whose terminal buffer is gone are left out."
   (tabulated-list-init-header))
 
 (defun claude-code-ide-sessions--refresh ()
-  "Redraw the current dashboard, keeping point on its session."
-  (claude-code-ide-sessions--update)
-  (tabulated-list-print t))
+  "Redraw the current dashboard, keeping every window on its session.
+Redrawing erases the buffer, which would send the point of each window
+other than the selected one back to the top."
+  (let ((rows (mapcar (lambda (window)
+                        (cons window (tabulated-list-get-id (window-point window))))
+                      (get-buffer-window-list (current-buffer) nil t))))
+    (claude-code-ide-sessions--update)
+    (tabulated-list-print t)
+    (pcase-dolist (`(,window . ,id) rows)
+      (unless (eq window (selected-window))
+        (when-let* ((pos (and id (claude-code-ide-sessions--row-position id))))
+          (set-window-point window pos))))))
+
+(defun claude-code-ide-sessions--row-position (id)
+  "Return the start of the current dashboard's row for session ID, or nil."
+  (save-excursion
+    (goto-char (point-min))
+    (catch 'found
+      (while (not (eobp))
+        (when (eq (tabulated-list-get-id) id)
+          (throw 'found (point)))
+        (forward-line 1)))))
 
 (defun claude-code-ide-sessions--stop-timer ()
   "Cancel the current dashboard's redraw timer."
@@ -212,6 +247,24 @@ Sessions whose terminal buffer is gone are left out."
       (if (get-buffer-window buffer t)
           (claude-code-ide-sessions--refresh)
         (claude-code-ide-sessions--stop-timer)))))
+
+(defun claude-code-ide-sessions--ensure-timer ()
+  "Start the current dashboard's redraw timer unless it is running."
+  (unless (timerp claude-code-ide-sessions--timer)
+    (setq claude-code-ide-sessions--timer
+          (run-with-timer claude-code-ide-sessions-refresh-interval
+                          claude-code-ide-sessions-refresh-interval
+                          #'claude-code-ide-sessions--tick (current-buffer)))))
+
+(defun claude-code-ide-sessions--on-shown (window)
+  "Resume redrawing once the dashboard is shown again in WINDOW.
+The timer stops while the dashboard is hidden; coming back by any
+buffer switch, not only the command, picks it up again."
+  (with-current-buffer (window-buffer window)
+    (when (derived-mode-p 'claude-code-ide-sessions-mode)
+      (unless (timerp claude-code-ide-sessions--timer)
+        (claude-code-ide-sessions--refresh))
+      (claude-code-ide-sessions--ensure-timer))))
 
 (defun claude-code-ide-sessions--on-context-updated ()
   "Redraw the dashboard when it is visible, as a lookup has landed."
@@ -257,7 +310,8 @@ Sessions whose terminal buffer is gone are left out."
   "Dashboard of Claude Code sessions."
   (setq tabulated-list-padding 1)
   (add-hook 'tabulated-list-revert-hook #'claude-code-ide-sessions--update nil t)
-  (add-hook 'kill-buffer-hook #'claude-code-ide-sessions--stop-timer nil t))
+  (add-hook 'kill-buffer-hook #'claude-code-ide-sessions--stop-timer nil t)
+  (add-hook 'window-buffer-change-functions #'claude-code-ide-sessions--on-shown nil t))
 
 (defun claude-code-ide-sessions--show (buffer)
   "Show BUFFER in the selected window, or a non-side one when it is a side window."
@@ -276,11 +330,7 @@ Sessions whose terminal buffer is gone are left out."
       (unless (derived-mode-p 'claude-code-ide-sessions-mode)
         (claude-code-ide-sessions-mode))
       (claude-code-ide-sessions--refresh)
-      (unless (timerp claude-code-ide-sessions--timer)
-        (setq claude-code-ide-sessions--timer
-              (run-with-timer claude-code-ide-sessions-refresh-interval
-                              claude-code-ide-sessions-refresh-interval
-                              #'claude-code-ide-sessions--tick buffer))))
+      (claude-code-ide-sessions--ensure-timer))
     (claude-code-ide-sessions--show buffer)))
 
 (provide 'claude-code-ide-sessions)
