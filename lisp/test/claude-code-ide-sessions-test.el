@@ -155,6 +155,7 @@ Titles are idle \"Fix bug\" and recaps \"did X\" for every session."
     (push (cons session-a '(:repo "/r" :branch "feat" :worktree t)) contexts)
     (should (equal (claude-code-ide-sessions-test--column session-a "State") "idle"))
     (should (equal (claude-code-ide-sessions-test--column session-a "Branch") "⎇ feat"))
+    (should (equal (claude-code-ide-sessions-test--column session-a "Title") "Fix bug"))
     (should (equal (claude-code-ide-sessions-test--column session-a "Recap") "did X"))))
 
 (ert-deftest claude-code-ide-sessions-test-entries-non-repo ()

@@ -155,6 +155,7 @@ missing or stale cache entry starts a lookup; the hook
                       (directory-file-name
                        (claude-code-ide-mcp-session-project-dir s)))))
     ("Branch" 24 claude-code-ide-sessions--branch-cell)
+    ("Title" 30 ,(lambda (s _c) (cdr (claude-code-ide-config--session-title s))))
     ("Recap" 0 ,(lambda (s _c) (or (claude-code-ide-config--session-recap s) ""))))
   "Dashboard columns as (NAME WIDTH FN).
 FN is called with the session and its context and returns the cell

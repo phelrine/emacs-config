@@ -517,7 +517,7 @@ The session belongs to ~/w/proj/ and has a connected client."
      (unwind-protect
          (progn
            (with-current-buffer term-buffer
-             (setq-local ghostel--title ,title))
+             (setq-local ghostel-title ,title))
            ,@body)
        (kill-buffer term-buffer))))
 
@@ -558,6 +558,21 @@ The session belongs to ~/w/proj/ and has a connected client."
     (setf (claude-code-ide-mcp-session-client session) nil)
     (should (equal (claude-code-ide-config--session-label session)
                    "proj [waiting] — ~/w/proj/"))))
+
+(ert-deftest claude-code-ide-config-test-session-label-shows-branch ()
+  "The session's branch follows the directory when its context knows it."
+  (claude-code-ide-config-test--with-titled-session "◑ Fix login bug"
+    (cl-letf (((symbol-function 'claude-code-ide-sessions-context)
+               (lambda (_session) '(:branch "feat"))))
+      (should (equal (claude-code-ide-config--session-label session)
+                     "proj [busy] Fix login bug — ~/w/proj/ (feat)")))))
+
+(ert-deftest claude-code-ide-config-test-session-label-without-branch ()
+  "Without a known branch the label keeps its plain form."
+  (claude-code-ide-config-test--with-titled-session "◑ Fix login bug"
+    (cl-letf (((symbol-function 'claude-code-ide-sessions-context) #'ignore))
+      (should (equal (claude-code-ide-config--session-label session)
+                     "proj [busy] Fix login bug — ~/w/proj/")))))
 
 ;;; Session Recaps
 

@@ -30,6 +30,7 @@ Key package management commands:
   - `auth-source-ghcli.el` - GitHub CLI authentication integration
   - `check-version-manager*.el` - Version manager (asdf/mise) environment diagnostics and auto-fix tools
   - `font-macos.el` - macOS fontset rules; keeps Japanese and symbol glyphs on the terminal grid (loaded from `init.el` only when `window-system` is `ns`)
+  - `claude-code-ide-config.el` / `claude-code-ide-sessions.el` - Claude Code IDE customisation and the session dashboard (`C-c C-'` → `L`)
   - `sql-ts-mode.el` - SQL tree-sitter mode
   - `vitest.el` - Vitest integration
   - `gotest-dape.el` - Go testing with DAP integration
