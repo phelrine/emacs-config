@@ -13,12 +13,20 @@
 ;;   runs in a git worktree, looked up asynchronously and cached.  Other
 ;;   modules add their own keys through
 ;;   `claude-code-ide-sessions-context-functions'.
+;; - Dashboard: `claude-code-ide-sessions-dashboard' lists every session
+;;   with its state, project, branch and the CLI's latest recap, redrawn
+;;   while visible.  Other modules add columns to
+;;   `claude-code-ide-sessions-columns' and keys to
+;;   `claude-code-ide-sessions-mode-map'.
 
 ;;; Code:
 
 (require 'cl-lib)
 (require 'claude-code-ide)
 (require 'claude-code-ide-mcp)
+(require 'tabulated-list)
+;; Terminal titles and CLI recaps for the dashboard's state and recap columns.
+(require 'claude-code-ide-config)
 
 ;;; Session Context
 
@@ -114,6 +122,165 @@ missing or stale cache entry starts a lookup; the hook
         (cl-loop for (key value) on (funcall fn session) by #'cddr
                  do (setq context (plist-put context key value))))
       context)))
+
+;;; Dashboard
+
+(defcustom claude-code-ide-sessions-refresh-interval 3
+  "Seconds between redraws of a visible session dashboard."
+  :type 'number
+  :group 'claude-code-ide)
+
+(defconst claude-code-ide-sessions--buffer-name "*Claude Sessions*"
+  "Name of the session dashboard buffer.")
+
+(defun claude-code-ide-sessions--state (session)
+  "Return SESSION's state for the dashboard.
+\"idle\" or \"busy\" when the terminal title tells, otherwise
+\"connected\" or \"waiting\" by whether the CLI has joined over MCP."
+  (symbol-name
+   (or (car (claude-code-ide-config--session-title session))
+       (if (claude-code-ide-mcp-session-client session) 'connected 'waiting))))
+
+(defun claude-code-ide-sessions--branch-cell (_session context)
+  "Return the branch cell for CONTEXT, marked when in a worktree."
+  (if-let* ((branch (plist-get context :branch)))
+      (concat (if (plist-get context :worktree) "⎇ " "") branch)
+    ""))
+
+(defvar claude-code-ide-sessions-columns
+  `(("Session" 20 ,(lambda (s _c) (claude-code-ide--session-display-name s)))
+    ("State" 9 ,(lambda (s _c) (claude-code-ide-sessions--state s)))
+    ("Project" 24 ,(lambda (s _c)
+                     (abbreviate-file-name
+                      (directory-file-name
+                       (claude-code-ide-mcp-session-project-dir s)))))
+    ("Branch" 24 claude-code-ide-sessions--branch-cell)
+    ("Recap" 0 ,(lambda (s _c) (or (claude-code-ide-config--session-recap s) ""))))
+  "Dashboard columns as (NAME WIDTH FN).
+FN is called with the session and its context and returns the cell
+string.  The last column takes the remaining width; add columns before
+it.")
+
+(defun claude-code-ide-sessions--entries ()
+  "Return the dashboard rows, most recently used session first.
+Sessions whose terminal buffer is gone are left out."
+  (claude-code-ide--cleanup-dead-sessions)
+  (let ((sessions (seq-filter
+                   (lambda (s) (buffer-live-p (claude-code-ide-mcp-session-buffer s)))
+                   (claude-code-ide-mcp--active-sessions))))
+    (mapcar
+     (lambda (session)
+       (let ((context (claude-code-ide-sessions-context session)))
+         (list session
+               (apply #'vector
+                      (mapcar (lambda (column)
+                                (or (funcall (nth 2 column) session context) ""))
+                              claude-code-ide-sessions-columns)))))
+     (sort sessions
+           (lambda (a b)
+             (> (or (claude-code-ide-mcp-session-last-used a) 0)
+                (or (claude-code-ide-mcp-session-last-used b) 0)))))))
+
+(defvar-local claude-code-ide-sessions--timer nil
+  "Timer redrawing this dashboard while it is visible.")
+
+(defun claude-code-ide-sessions--update ()
+  "Recompute the current dashboard's columns and rows without drawing."
+  (setq tabulated-list-format
+        (apply #'vector (mapcar (lambda (column)
+                                  (list (nth 0 column) (nth 1 column) nil))
+                                claude-code-ide-sessions-columns)))
+  (setq tabulated-list-entries (claude-code-ide-sessions--entries))
+  (tabulated-list-init-header))
+
+(defun claude-code-ide-sessions--refresh ()
+  "Redraw the current dashboard, keeping point on its session."
+  (claude-code-ide-sessions--update)
+  (tabulated-list-print t))
+
+(defun claude-code-ide-sessions--stop-timer ()
+  "Cancel the current dashboard's redraw timer."
+  (when (timerp claude-code-ide-sessions--timer)
+    (cancel-timer claude-code-ide-sessions--timer))
+  (setq claude-code-ide-sessions--timer nil))
+
+(defun claude-code-ide-sessions--tick (buffer)
+  "Redraw dashboard BUFFER, or stop its timer once it is gone or hidden."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (if (get-buffer-window buffer t)
+          (claude-code-ide-sessions--refresh)
+        (claude-code-ide-sessions--stop-timer)))))
+
+(defun claude-code-ide-sessions--on-context-updated ()
+  "Redraw the dashboard when it is visible, as a lookup has landed."
+  (when-let* ((buffer (get-buffer claude-code-ide-sessions--buffer-name))
+              ((get-buffer-window buffer t)))
+    (with-current-buffer buffer
+      (claude-code-ide-sessions--refresh))))
+
+(add-hook 'claude-code-ide-sessions-context-updated-hook
+          #'claude-code-ide-sessions--on-context-updated)
+
+(defun claude-code-ide-sessions-switch ()
+  "Show the session at point in its side window and select it."
+  (interactive)
+  (let* ((session (or (tabulated-list-get-id) (user-error "No session on this line")))
+         (buffer (claude-code-ide-mcp-session-buffer session)))
+    (unless (buffer-live-p buffer)
+      (user-error "Buffer for this session no longer exists"))
+    (when-let* ((window (claude-code-ide--display-buffer-in-side-window buffer)))
+      (select-window window))))
+
+(defun claude-code-ide-sessions-kill ()
+  "Stop the session at point after confirmation."
+  (interactive)
+  (let ((session (or (tabulated-list-get-id) (user-error "No session on this line"))))
+    (when (yes-or-no-p (format "Stop Claude Code %s? "
+                               (claude-code-ide--session-display-name session)))
+      (let ((buffer (claude-code-ide-mcp-session-buffer session)))
+        (if (buffer-live-p buffer)
+            (kill-buffer buffer)
+          (claude-code-ide--cleanup-session session)))
+      (claude-code-ide-sessions--refresh))))
+
+(defvar claude-code-ide-sessions-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "RET") #'claude-code-ide-sessions-switch)
+    (define-key map (kbd "k") #'claude-code-ide-sessions-kill)
+    map)
+  "Keymap for `claude-code-ide-sessions-mode'.
+`g' redraws through `revert-buffer'.  Other modules add their own keys.")
+
+(define-derived-mode claude-code-ide-sessions-mode tabulated-list-mode "Claude-Sessions"
+  "Dashboard of Claude Code sessions."
+  (setq tabulated-list-padding 1)
+  (add-hook 'tabulated-list-revert-hook #'claude-code-ide-sessions--update nil t)
+  (add-hook 'kill-buffer-hook #'claude-code-ide-sessions--stop-timer nil t))
+
+(defun claude-code-ide-sessions--show (buffer)
+  "Show BUFFER in the selected window, or a non-side one when it is a side window."
+  (when (window-parameter (selected-window) 'window-side)
+    (when-let* ((window (seq-find (lambda (w) (not (window-parameter w 'window-side)))
+                                  (window-list nil 'no-minibuf))))
+      (select-window window)))
+  (switch-to-buffer buffer))
+
+;;;###autoload
+(defun claude-code-ide-sessions-dashboard ()
+  "Show every Claude Code session with what it is working on."
+  (interactive)
+  (let ((buffer (get-buffer-create claude-code-ide-sessions--buffer-name)))
+    (with-current-buffer buffer
+      (unless (derived-mode-p 'claude-code-ide-sessions-mode)
+        (claude-code-ide-sessions-mode))
+      (claude-code-ide-sessions--refresh)
+      (unless (timerp claude-code-ide-sessions--timer)
+        (setq claude-code-ide-sessions--timer
+              (run-with-timer claude-code-ide-sessions-refresh-interval
+                              claude-code-ide-sessions-refresh-interval
+                              #'claude-code-ide-sessions--tick buffer))))
+    (claude-code-ide-sessions--show buffer)))
 
 (provide 'claude-code-ide-sessions)
 ;;; claude-code-ide-sessions.el ends here

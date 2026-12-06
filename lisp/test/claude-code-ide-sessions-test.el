@@ -106,5 +106,109 @@
         (claude-code-ide-sessions-context session))
       (should (= calls 1)))))
 
+;;; Dashboard
+
+(defmacro claude-code-ide-sessions-test--with-sessions (&rest body)
+  "Run BODY with two stub sessions, `session-a' used before `session-b'.
+Bound for BODY: `session-a', `session-b', and `contexts', an alist from
+session to the context `claude-code-ide-sessions-context' returns.
+Titles are idle \"Fix bug\" and recaps \"did X\" for every session."
+  (declare (indent 0))
+  `(let* ((buffer-a (generate-new-buffer "*claude-code[a]*"))
+          (buffer-b (generate-new-buffer "*claude-code[b]*"))
+          (session-a (make-claude-code-ide-mcp-session
+                      :buffer buffer-a :last-used 1.0 :project-dir "/r/a/"))
+          (session-b (make-claude-code-ide-mcp-session
+                      :buffer buffer-b :last-used 2.0 :project-dir "/r/b/"))
+          (contexts nil))
+     (unwind-protect
+         (cl-letf (((symbol-function 'claude-code-ide-mcp--active-sessions)
+                    (lambda () (list session-a session-b)))
+                   ((symbol-function 'claude-code-ide-config--session-title)
+                    (lambda (_s) '(idle . "Fix bug")))
+                   ((symbol-function 'claude-code-ide-config--session-recap)
+                    (lambda (_s) "did X"))
+                   ((symbol-function 'claude-code-ide-sessions-context)
+                    (lambda (s) (cdr (assq s contexts)))))
+           ,@body)
+       (dolist (b (list buffer-a buffer-b "*Claude Sessions*"))
+         (when (get-buffer b)
+           (let ((kill-buffer-query-functions nil)) (kill-buffer b)))))))
+
+(defun claude-code-ide-sessions-test--row (session)
+  "Return the dashboard row vector for SESSION."
+  (cadr (assq session (claude-code-ide-sessions--entries))))
+
+(defun claude-code-ide-sessions-test--column (session name)
+  "Return SESSION's cell in the dashboard column called NAME."
+  (aref (claude-code-ide-sessions-test--row session)
+        (cl-position name claude-code-ide-sessions-columns
+                     :key #'car :test #'equal)))
+
+(ert-deftest claude-code-ide-sessions-test-entries-mru-order ()
+  (claude-code-ide-sessions-test--with-sessions
+    (should (equal (mapcar #'car (claude-code-ide-sessions--entries))
+                   (list session-b session-a)))))
+
+(ert-deftest claude-code-ide-sessions-test-entries-columns ()
+  (claude-code-ide-sessions-test--with-sessions
+    (push (cons session-a '(:repo "/r" :branch "feat" :worktree t)) contexts)
+    (should (equal (claude-code-ide-sessions-test--column session-a "State") "idle"))
+    (should (equal (claude-code-ide-sessions-test--column session-a "Branch") "⎇ feat"))
+    (should (equal (claude-code-ide-sessions-test--column session-a "Recap") "did X"))))
+
+(ert-deftest claude-code-ide-sessions-test-entries-non-repo ()
+  (claude-code-ide-sessions-test--with-sessions
+    (should (equal (claude-code-ide-sessions-test--column session-a "Branch") ""))))
+
+(ert-deftest claude-code-ide-sessions-test-entries-skip-dead-buffers ()
+  (claude-code-ide-sessions-test--with-sessions
+    (kill-buffer (claude-code-ide-mcp-session-buffer session-a))
+    (should (equal (mapcar #'car (claude-code-ide-sessions--entries))
+                   (list session-b)))))
+
+(ert-deftest claude-code-ide-sessions-test-extra-column ()
+  (claude-code-ide-sessions-test--with-sessions
+    (push (cons session-a '(:pr 7)) contexts)
+    (let ((claude-code-ide-sessions-columns
+           (append (butlast claude-code-ide-sessions-columns)
+                   (list (list "PR" 6 (lambda (_s c) (format "#%s" (plist-get c :pr)))))
+                   (last claude-code-ide-sessions-columns))))
+      (should (equal (claude-code-ide-sessions-test--column session-a "PR") "#7"))
+      (should (equal (claude-code-ide-sessions-test--column session-a "Recap") "did X")))))
+
+(ert-deftest claude-code-ide-sessions-test-empty ()
+  (cl-letf (((symbol-function 'claude-code-ide-mcp--active-sessions) #'ignore))
+    (unwind-protect
+        (progn
+          (claude-code-ide-sessions-dashboard)
+          (with-current-buffer "*Claude Sessions*"
+            (should (derived-mode-p 'claude-code-ide-sessions-mode))
+            (should-not tabulated-list-entries)))
+      (kill-buffer "*Claude Sessions*"))))
+
+(ert-deftest claude-code-ide-sessions-test-timer-stops-on-kill ()
+  (claude-code-ide-sessions-test--with-sessions
+    (claude-code-ide-sessions-dashboard)
+    (let ((timer (buffer-local-value 'claude-code-ide-sessions--timer
+                                     (get-buffer "*Claude Sessions*"))))
+      (should (timerp timer))
+      (kill-buffer "*Claude Sessions*")
+      (should-not (memq timer timer-list)))))
+
+(ert-deftest claude-code-ide-sessions-test-kill-confirms ()
+  (claude-code-ide-sessions-test--with-sessions
+    (claude-code-ide-sessions-dashboard)
+    (with-current-buffer "*Claude Sessions*"
+      (goto-char (point-min))
+      (let ((target (tabulated-list-get-id))
+            (kill-buffer-query-functions nil))
+        (cl-letf (((symbol-function 'yes-or-no-p) #'ignore))
+          (claude-code-ide-sessions-kill))
+        (should (buffer-live-p (claude-code-ide-mcp-session-buffer target)))
+        (cl-letf (((symbol-function 'yes-or-no-p) (lambda (_p) t)))
+          (claude-code-ide-sessions-kill))
+        (should-not (buffer-live-p (claude-code-ide-mcp-session-buffer target)))))))
+
 (provide 'claude-code-ide-sessions-test)
 ;;; claude-code-ide-sessions-test.el ends here
