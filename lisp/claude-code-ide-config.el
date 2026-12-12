@@ -14,8 +14,9 @@
 ;;   Emacs and handed straight back
 ;; - Per-repository environment (Claude account, tool versions) via mise
 ;; - Session list labelled with each instance's state and CLI-set title,
-;;   annotated with the CLI's latest recap
+;;   annotated with the CLI's latest recap and its branch
 ;; - Session buffer's `default-directory' following the CLI into worktrees
+;; - Session dashboard (`claude-code-ide-sessions') on the menu's "L"
 
 ;;; Code:
 
@@ -25,6 +26,8 @@
 (require 'posframe)
 (require 'mise-env)
 (require 'claude-code-ide-ghostel)
+;; Loaded from `claude-code-ide-config-setup': it requires this file back.
+(declare-function claude-code-ide-sessions-context "claude-code-ide-sessions")
 ;; For `server-edit' and `server-switch-buffer': the CLI's external-editor
 ;; key reaches Emacs through the server, and we take over how it displays.
 (require 'server)
@@ -500,17 +503,20 @@ STATE is `idle', `busy', or nil when the title carries no glyph."
 (defun claude-code-ide-config--session-label (session)
   "Return the session list label for SESSION.
 Shows the working state and title when the terminal reported one, the
-connection state otherwise."
+connection state otherwise, and the branch once its lookup has landed."
   (let* ((title (claude-code-ide-config--session-title session))
          (state (or (car title)
                     (if (claude-code-ide-mcp-session-client session)
-                        'connected 'waiting))))
-    (format "%s [%s]%s — %s"
+                        'connected 'waiting)))
+         (branch (when (fboundp 'claude-code-ide-sessions-context)
+                   (plist-get (claude-code-ide-sessions-context session) :branch))))
+    (format "%s [%s]%s — %s%s"
             (claude-code-ide--session-display-name session)
             state
             (if (cdr title) (concat " " (cdr title)) "")
             (abbreviate-file-name
-             (claude-code-ide-mcp-session-project-dir session)))))
+             (claude-code-ide-mcp-session-project-dir session))
+            (if branch (format " (%s)" branch) ""))))
 
 ;;; Session Recaps
 
@@ -881,6 +887,11 @@ no session is registered under."
               #'claude-code-ide-config--add-hook-settings)
   (advice-add 'claude-code-ide--get-working-directory :around
               #'claude-code-ide-config--working-directory)
+
+  ;; Dashboard of every session, opened from the menu next to the list
+  (require 'claude-code-ide-sessions)
+  (transient-append-suffix 'claude-code-ide-menu "l"
+    '("L" "Session dashboard" claude-code-ide-sessions-dashboard))
 
   ;; Add tile menu to Navigation group in transient menu
   (transient-append-suffix 'claude-code-ide-menu '(1 1 -1)
