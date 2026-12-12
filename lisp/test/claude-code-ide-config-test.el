@@ -9,8 +9,8 @@
 ;;     -f ert-run-tests-batch-and-exit
 ;;
 ;; Sections follow `claude-code-ide-config.el': terminal keys, the
-;; external-editor prompt handoff, the per-repository environment, then
-;; session titles.
+;; external-editor prompt handoff, the per-repository environment,
+;; session titles, then following the CLI's directory.
 
 ;;; Code:
 
@@ -621,6 +621,138 @@ The session belongs to ~/w/proj/ and has a connected client."
             (setq-local ghostel--pid 4242))
           (should (eql (claude-code-ide-config--terminal-pid term-buffer) 4242)))
       (kill-buffer term-buffer))))
+
+;;; Following the CLI's Directory
+
+(defmacro claude-code-ide-config-test--with-worktree (&rest body)
+  "Run BODY in a stub session's buffer, started in a repository.
+Bound for BODY: `repo' and its linked worktree `tree', `other' an
+unrelated repository, and `session', registered under the id \"s \\='1\"."
+  (declare (indent 0))
+  `(let* ((root (file-name-as-directory
+                 (file-truename (make-temp-file "cc-worktree" t))))
+          (repo (concat root "repo/"))
+          (tree (concat root "日本 tree/"))
+          (other (concat root "other/"))
+          (claude-code-ide-mcp--sessions (make-hash-table :test #'equal))
+          (buffer (generate-new-buffer "*claude-code[test]*"))
+          (session (make-claude-code-ide-mcp-session
+                    :buffer buffer :project-dir repo)))
+     (ignore other)
+     (puthash "s '1" session claude-code-ide-mcp--sessions)
+     (unwind-protect
+         (cl-flet ((git (&rest args)
+                     (unless (zerop (apply #'call-process "git" nil nil nil args))
+                       (error "git %S failed" args))))
+           (git "init" "-q" repo)
+           (git "init" "-q" other)
+           (git "-C" repo "-c" "user.name=t" "-c" "user.email=t@example.invalid"
+                "commit" "-q" "--allow-empty" "-m" "init")
+           (git "-C" repo "worktree" "add" "-q" "--detach" tree)
+           (make-directory (concat tree "sub"))
+           (make-directory (concat repo "sub"))
+           (with-current-buffer buffer
+             (setq default-directory repo)
+             (setq-local claude-code-ide--session session)
+             ,@body))
+       (kill-buffer buffer)
+       (delete-directory root t))))
+
+(defun claude-code-ide-config-test--report (cwd &rest extra)
+  "Deliver a hook payload reporting CWD, with EXTRA keys, for the stub session."
+  (claude-code-ide-config-hook-report
+   (base64-encode-string "s '1" t)
+   (base64-encode-string
+    (encode-coding-string (json-encode `(:cwd ,cwd ,@extra)) 'utf-8) t)))
+
+(ert-deftest claude-code-ide-config-test-directory-follows-worktree ()
+  "Entering a worktree moves the buffer to its root; leaving moves it back."
+  (claude-code-ide-config-test--with-worktree
+    (claude-code-ide-config-test--report (concat tree "sub"))
+    (should (equal default-directory tree))
+    (claude-code-ide-config-test--report (concat repo "sub"))
+    (should (equal default-directory repo))))
+
+(ert-deftest claude-code-ide-config-test-directory-ignores-elsewhere ()
+  "Other repositories, missing directories and subagents do not move it."
+  (claude-code-ide-config-test--with-worktree
+    (claude-code-ide-config-test--report tree)
+    (dolist (dir (list other root (concat root "gone")))
+      (claude-code-ide-config-test--report dir)
+      (should (equal default-directory tree)))
+    (claude-code-ide-config-test--report repo :agent_id "a1")
+    (should (equal default-directory tree))))
+
+(ert-deftest claude-code-ide-config-test-directory-keeps-subdirectory-project ()
+  "A project below the repository root returns to itself, not to the root."
+  (claude-code-ide-config-test--with-worktree
+    (let ((project (concat repo "sub/")))
+      (setf (claude-code-ide-mcp-session-project-dir session) project)
+      (claude-code-ide-config-test--report tree)
+      (should (equal default-directory tree))
+      (claude-code-ide-config-test--report repo)
+      (should (equal default-directory project)))))
+
+(ert-deftest claude-code-ide-config-test-directory-tolerates-bad-reports ()
+  "Unknown sessions and unreadable payloads are ignored without an error."
+  (claude-code-ide-config-test--with-worktree
+    (claude-code-ide-config-hook-report (base64-encode-string "nope") "")
+    (claude-code-ide-config-hook-report (base64-encode-string "s '1") "e30=")
+    (claude-code-ide-config-hook-report (base64-encode-string "s '1") "!")
+    (should (equal default-directory repo))))
+
+(ert-deftest claude-code-ide-config-test-working-directory-stays-on-project ()
+  "Session commands still find the project from a buffer in a worktree."
+  (claude-code-ide-config-test--with-worktree
+    (setq default-directory tree)
+    (should (equal (claude-code-ide-config--working-directory (lambda () 'orig))
+                   repo))
+    (with-temp-buffer
+      (should (eq (claude-code-ide-config--working-directory (lambda () 'orig))
+                  'orig)))))
+
+(ert-deftest claude-code-ide-config-test-hook-command-delivers-payload ()
+  "The settings survive command parsing, and the hook runs the client right."
+  (let* ((dir (file-name-as-directory (make-temp-file "cc client" t)))
+         (client (concat dir "emacsclient"))
+         (out (concat dir "out")))
+    (unwind-protect
+        (cl-letf (((symbol-function 'claude-code-ide-config--editor-command)
+                   (lambda () client)))
+          (with-temp-file client
+            (insert "#!/bin/sh\nfor a; do last=$a; done\nprintf %s \"$last\" > "
+                    (shell-quote-argument out) "\necho noise\n"))
+          (set-file-modes client #o755)
+          (let* ((args (claude-code-ide--parse-command-string
+                        (claude-code-ide-config--add-hook-settings
+                         (lambda (&rest _) "claude --allowedTools a b")
+                         nil nil "s '1")))
+                 (settings (json-parse-string (cadr (member "--settings" args))))
+                 (hooks (gethash "hooks" settings))
+                 (command (gethash "command"
+                                   (aref (gethash "hooks" (aref (gethash "Stop" hooks) 0)) 0)))
+                 (payload "{\"cwd\":\"/tmp/a \\\"$(x)\"}"))
+            (should (equal (sort (hash-table-keys hooks) #'string<)
+                           '("CwdChanged" "PostToolUse" "SessionStart" "Stop")))
+            (should (equal (gethash "matcher" (aref (gethash "PostToolUse" hooks) 0))
+                           "EnterWorktree|ExitWorktree"))
+            (with-temp-buffer
+              (insert payload)
+              (should (eq 0 (call-process-region nil nil "sh" t t nil "-c" command)))
+              (should (string-empty-p (buffer-string))))
+            (should (equal (read (with-temp-buffer (insert-file-contents out)
+                                                   (buffer-string)))
+                           (list 'claude-code-ide-config-hook-report
+                                 (base64-encode-string "s '1" t)
+                                 (base64-encode-string payload t))))))
+      (delete-directory dir t))))
+
+(ert-deftest claude-code-ide-config-test-hook-settings-need-client ()
+  "Without an emacsclient the command is left as it was."
+  (cl-letf (((symbol-function 'claude-code-ide-config--editor-command) #'ignore))
+    (should (equal (claude-code-ide-config--add-hook-settings
+                    (lambda (&rest _) "claude") nil nil "id")
+                   "claude"))))
 
 (provide 'claude-code-ide-config-test)
 ;;; claude-code-ide-config-test.el ends here

@@ -15,6 +15,7 @@
 ;; - Per-repository environment (Claude account, tool versions) via mise
 ;; - Session list labelled with each instance's state and CLI-set title,
 ;;   annotated with the CLI's latest recap
+;; - Session buffer's `default-directory' following the CLI into worktrees
 
 ;;; Code:
 
@@ -65,6 +66,16 @@ Any other leading glyph is a spinner frame, meaning it is working.")
 (defconst claude-code-ide-config--cli-recap-hint-regexp
   " *([^()]*recaps in /config)\\'"
   "Match the settings hint the CLI appends to each recap.")
+
+(defconst claude-code-ide-config--cli-directory-hooks
+  '((SessionStart)
+    (PostToolUse . "EnterWorktree|ExitWorktree")
+    (CwdChanged)
+    (Stop))
+  "Hook events, as (EVENT . MATCHER), that report the CLI's directory.
+Each one's payload carries it as `cwd'.  `CwdChanged' covers only shell
+`cd', not entering or leaving a worktree, hence the tool matcher.
+`Stop' repeats the directory every turn, making up for a lost report.")
 
 ;;; C-o Terminal Keybinding
 
@@ -720,6 +731,114 @@ buffer in the main area, then delete other windows normally."
         (set-window-buffer (selected-window) buf)
         (funcall orig-fun nil interactive)))))
 
+;;; Following the CLI's Directory
+
+;; The CLI can move to another worktree mid-session.  Hooks passed on its
+;; command line report where it is, and the session buffer's
+;; `default-directory' follows, so magit and `find-file' open the tree
+;; Claude is working in.  The session itself stays with the project it was
+;; started for.
+
+(defun claude-code-ide-config--git-toplevel (dir)
+  "Return (TOPLEVEL . COMMON-DIR) of the git tree holding DIR, or nil.
+Every worktree of a repository shares its COMMON-DIR."
+  (with-temp-buffer
+    ;; DIR may be gone already; let git find that out, not `call-process'.
+    (setq default-directory temporary-file-directory)
+    (when (eq 0 (call-process "git" nil '(t nil) nil
+                              "-C" (expand-file-name dir)
+                              "rev-parse" "--path-format=absolute"
+                              "--show-toplevel" "--git-common-dir"))
+      (pcase (split-string (decode-coding-string (buffer-string) 'utf-8) "\n" t)
+        (`(,toplevel ,common-dir)
+         (cons (file-name-as-directory toplevel) common-dir))))))
+
+(defun claude-code-ide-config--follow-directory (session cwd)
+  "Point SESSION's buffer at the worktree holding CWD.
+Only worktrees of the session's own repository count, so a passing `cd'
+into a subdirectory or another repository changes nothing."
+  (when-let* ((buffer (claude-code-ide-mcp-session-buffer session))
+              ((buffer-live-p buffer))
+              (project-dir (claude-code-ide-mcp-session-project-dir session))
+              (home (claude-code-ide-config--git-toplevel project-dir))
+              (current (claude-code-ide-config--git-toplevel cwd))
+              ((equal (cdr home) (cdr current))))
+    (with-current-buffer buffer
+      (setq default-directory
+            (if (equal (car home) (car current))
+                (file-name-as-directory project-dir)
+              (car current))))))
+
+(defun claude-code-ide-config-hook-report (session-id payload)
+  "Handle a directory report from a CLI hook, sent through emacsclient.
+SESSION-ID and the hook's JSON PAYLOAD are both base64-encoded, so that
+neither can be read as Lisp or shell syntax on the way here."
+  (condition-case err
+      (when-let* ((session (claude-code-ide-mcp--get-session-by-id
+                            (decode-coding-string
+                             (base64-decode-string session-id) 'utf-8)))
+                  (data (json-parse-string
+                         (decode-coding-string
+                          (base64-decode-string payload) 'utf-8)))
+                  ;; A subagent's worktree is not the session's.
+                  ((not (gethash "agent_id" data)))
+                  (cwd (gethash "cwd" data)))
+        (claude-code-ide-config--follow-directory session cwd))
+    (error
+     (claude-code-ide-debug "Directory report failed: %s"
+                            (error-message-string err))))
+  nil)
+
+(defun claude-code-ide-config--hook-settings (client session-id)
+  "Return settings JSON whose hooks report SESSION-ID's directory via CLIENT.
+The hooks stay silent, since the CLI feeds some hook output to Claude,
+and `-a false' keeps a missing server from starting another editor."
+  (let* ((command
+          (format "%s -a false -e \"(claude-code-ide-config-hook-report \\\"%s\\\" \\\"$(base64 | tr -d '\\n')\\\")\" >/dev/null 2>&1 || true"
+                  (shell-quote-argument client)
+                  (base64-encode-string
+                   (encode-coding-string session-id 'utf-8) t)))
+         (hooks (vector `((type . "command") (command . ,command) (timeout . 5)))))
+    ;; `split-string-shell-command', which the ghostel and eat backends go
+    ;; through, splits at shell operators even when they are quoted.  They
+    ;; only occur inside JSON strings here, so spell them as JSON escapes.
+    (replace-regexp-in-string
+     "[|&;<>()$`]"
+     (lambda (operator) (format "\\u%04x" (string-to-char operator)))
+     (json-encode
+      `((hooks . ,(mapcar
+                   (pcase-lambda (`(,event . ,matcher))
+                     (cons event
+                           (vector `(,@(when matcher `((matcher . ,matcher)))
+                                     (hooks . ,hooks)))))
+                   claude-code-ide-config--cli-directory-hooks))))
+     t t)))
+
+(defun claude-code-ide-config--add-hook-settings (orig-fun &optional continue resume session-id)
+  "Advice around `claude-code-ide--build-claude-command' adding our hooks.
+ORIG-FUN receives CONTINUE, RESUME and SESSION-ID unchanged.  Passing the
+hooks on the command line covers every Claude profile without touching
+its settings file."
+  (let ((command (funcall orig-fun continue resume session-id))
+        (client (claude-code-ide-config--editor-command)))
+    (if (and client session-id)
+        (concat command " --settings "
+                (shell-quote-argument
+                 (claude-code-ide-config--hook-settings client session-id)))
+      command)))
+
+(defun claude-code-ide-config--working-directory (orig-fun)
+  "Advice around `claude-code-ide--get-working-directory'.
+In a session buffer, answer with the session's project: ORIG-FUN goes by
+`default-directory', which may have followed the CLI into a worktree that
+no session is registered under."
+  (if claude-code-ide--session
+      (expand-file-name
+       (claude-code-ide-mcp-session-project-dir claude-code-ide--session))
+    (funcall orig-fun)))
+
+;;; Setup
+
 (defun claude-code-ide-config-setup ()
   "Setup claude-code-ide custom configuration."
   ;; Keybindings and posframe input for new session buffers.  Advice on
@@ -755,6 +874,13 @@ buffer in the main area, then delete other windows normally."
   ;; Label the session list with what each instance is working on
   (advice-add 'claude-code-ide-list-sessions :override
               #'claude-code-ide-config-list-sessions)
+
+  ;; Follow the CLI into worktrees, while session commands keep to the
+  ;; project the session was started for
+  (advice-add 'claude-code-ide--build-claude-command :around
+              #'claude-code-ide-config--add-hook-settings)
+  (advice-add 'claude-code-ide--get-working-directory :around
+              #'claude-code-ide-config--working-directory)
 
   ;; Add tile menu to Navigation group in transient menu
   (transient-append-suffix 'claude-code-ide-menu '(1 1 -1)
